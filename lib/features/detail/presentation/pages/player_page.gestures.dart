@@ -1,0 +1,405 @@
+// ignore_for_file: invalid_use_of_protected_member
+part of 'player_page.dart';
+
+extension _PlayerGestures on _PlayerPageState {
+  /// Phones and tablets: taps are resolved here rather than by a double-tap
+  /// recogniser, which held every single tap back by 300 ms.
+  bool get _tapTap => !isDesktopPlatform && !_compact;
+
+  void _onVideoTap(Offset at, BoxConstraints constraints) {
+    final c = _controller;
+    final ready =
+        c != null &&
+        c.value.isInitialized &&
+        !_initializing &&
+        _errorMessage == null;
+    final action = _tapSeek.onTap(
+      TapSeekTracker.zoneOf(at.dx, constraints.maxWidth),
+      _now,
+      canSeek: ready && !_isLive && _panel == _SidePanel.none,
+      centreTogglesPlay: ready && _panel == _SidePanel.none,
+    );
+    _tapTimer?.cancel();
+    if (action == TapAction.pending) {
+      _tapTimer = Timer(_tapSeek.doubleTapWindow, () {
+        if (!mounted) return;
+        final late = _tapSeek.flush(_now);
+        if (late != null) _runTapAction(late);
+      });
+      return;
+    }
+    _runTapAction(action);
+  }
+
+  void _runTapAction(TapAction action) {
+    switch (action) {
+      case TapAction.pending:
+        return;
+      case TapAction.toggleControls:
+        _toggleControls();
+      case TapAction.togglePlay:
+        _togglePlay();
+        if (isMobilePlatform) HapticFeedback.selectionClick();
+      case TapAction.seekBack:
+      case TapAction.seekForward:
+        final dir = action == TapAction.seekBack ? -1 : 1;
+        _seekRelative(_seekStep * dir);
+        _showSeekRipple(dir);
+        // The ripple is on the far side of the thumb; the tick is what says
+        // the tap landed while the eyes stay on the picture.
+        if (isMobilePlatform) HapticFeedback.selectionClick();
+    }
+  }
+
+  /// [initialDeltaPx]: how far the finger has already travelled from where
+  /// it touched down, by the time the swipe was recognised as horizontal.
+  void _onHDragStart(
+    DragStartDetails _, {
+    double initialDeltaPx = 0,
+    required double widthPx,
+  }) {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    _hideTimer?.cancel();
+    if (!_controlsVisible) {
+      // setState, not a bare assignment. The overlay is painted by a
+      // FadeTransition, which rebuilds only itself, while `_controlsVisible` is
+      // also read by the `IgnorePointer` inside _buildControlsOverlay. Flipping
+      // the flag without a rebuild faded the controls in over the video and
+      // left every one of them inert: play/pause, the seek bar, every button.
+      // Measured — a swipe then a tap on the play button gave opacity=1.0 with
+      // zero taps delivered. And since _scheduleHide only fires while the video
+      // is PLAYING, pausing in that state left the dead overlay up for good.
+      setState(() => _controlsVisible = true);
+      _controlsAnimation.forward();
+    }
+    FramePreviewService.scrubbing = true;
+    _scrub.value = _ScrubState(
+      baseline: c.value.position,
+      duration: c.value.duration,
+      deltaPx: initialDeltaPx,
+      widthPx: widthPx,
+    );
+  }
+
+  void _onHDragUpdate(DragUpdateDetails details, BoxConstraints constraints) {
+    final state = _scrub.value;
+    if (state == null) return;
+    final next = state.copyWith(deltaPx: state.deltaPx + details.delta.dx);
+    // A tick when the finger crosses back into "never mind", and out of it.
+    if (next.cancels != state.cancels) HapticFeedback.selectionClick();
+    _scrub.value = next;
+  }
+
+  void _onHDragEnd(DragEndDetails _) {
+    unawaited(FramePreviewService.endScrub());
+    final state = _scrub.value;
+    final c = _controller;
+    FramePreviewService.scrubbing = false;
+    _scrub.value = null;
+    if (state == null || c == null || !c.value.isInitialized) {
+      _scheduleHide();
+      return;
+    }
+    // Brought back to where it began: nothing to do. It used to seek to the
+    // position the swipe started from, a jump backwards and a rebuffer.
+    if (state.cancels) {
+      _scheduleHide();
+      return;
+    }
+    final target = state.previewPosition();
+    // Route through _seekTo so the swipe-scrub honours the party control gate
+    // and broadcasts the seek, like every other seek surface.
+    _seekTo(target);
+    _scheduleHide();
+  }
+
+  void _onHDragCancel() {
+    unawaited(FramePreviewService.endScrub());
+    FramePreviewService.scrubbing = false;
+    _scrub.value = null;
+    _scheduleHide();
+  }
+
+  void _onLongPressStart(LongPressStartDetails _) {
+    if (_controlsVisible) return;
+    final c = _controller;
+    if (c == null || !c.value.isInitialized || !c.value.isPlaying) return;
+    // A guest without control must not boost; and when we do boost, share the
+    // rate so peers speed up together instead of the host's heartbeat leaking a
+    // 2x-advanced position that jerks guests forward.
+    if (_partyBlockLocal()) return;
+    _speedBeforeBoost = _playbackSpeed;
+    _speedBoost.value = true;
+    c.setPlaybackSpeed(_longPressBoost);
+    _partyEmit('rate', rate: _longPressBoost);
+  }
+
+  void _onLongPressEnd(LongPressEndDetails _) {
+    if (!_speedBoost.value) return;
+    _speedBoost.value = false;
+    final c = _controller;
+    final restore = _speedBeforeBoost ?? 1.0;
+    _speedBeforeBoost = null;
+    if (c != null && c.value.isInitialized) {
+      c.setPlaybackSpeed(restore);
+    }
+    _partyEmit('rate', rate: restore);
+  }
+
+  void _showSeekRipple(int direction) {
+    if (_seekRippleDirection != direction) {
+      _seekRippleSeconds = _seekSeconds;
+    } else {
+      _seekRippleSeconds += _seekSeconds;
+    }
+    setState(() => _seekRippleDirection = direction);
+    _seekRippleController.forward(from: 0);
+    _seekRippleTimer?.cancel();
+    _seekRippleTimer = Timer(_tapSeek.rippleWindow, () {
+      if (!mounted) return;
+      setState(() {
+        _seekRippleDirection = 0;
+        _seekRippleSeconds = 0;
+      });
+    });
+  }
+
+  // ── scale: the one recogniser that covers both hands ──────────────────────
+  //
+  // Flutter refuses a pan recogniser and a scale recogniser on the same
+  // detector — scale is a superset of pan, and having both asserts. So the
+  // player now registers only onScale*, and one finger is routed straight back
+  // into the pan logic below, unchanged. ScaleUpdateDetails carries everything
+  // DragUpdateDetails did: focalPointDelta is delta, localFocalPoint is
+  // localPosition.
+  //
+  // pointerCount is checked on every update rather than once at the start,
+  // because a second finger often lands a frame or two after the first.
+
+  void _onScaleStart(ScaleStartDetails d, BoxConstraints constraints) {
+    _zoomAtPinchStart = _videoZoom;
+    _onPanStart(
+      DragStartDetails(
+        globalPosition: d.focalPoint,
+        localPosition: d.localFocalPoint,
+      ),
+      constraints,
+    );
+  }
+
+  void _onScaleUpdate(ScaleUpdateDetails d, BoxConstraints constraints) {
+    if (d.pointerCount < 2 && _pinchLatched) return;
+    if (d.pointerCount >= 2) {
+      // A pinch cancels whatever the single-finger path had begun, so a
+      // brightness slide does not keep running under the zoom.
+      if (_dragStart != null) _onPanCancel();
+      final next = (_zoomAtPinchStart * d.scale)
+          .clamp(_kMinZoom, _kMaxZoom)
+          .toDouble();
+      if (next != _videoZoom) {
+        setState(() => _videoZoom = next);
+        _swipeIndicator.value = _SwipeIndicator(_SwipeType.zoom, next);
+      }
+      return;
+    }
+    _onPanUpdate(
+      DragUpdateDetails(
+        globalPosition: d.focalPoint,
+        localPosition: d.localFocalPoint,
+        delta: d.focalPointDelta,
+      ),
+      constraints,
+    );
+  }
+
+  void _onScaleEnd(ScaleEndDetails d) {
+    // Taken away by the system rather than lifted: undo, never commit.
+    if (_pointerCancelled) {
+      _pointerCancelled = false;
+      _pinchLatched = false;
+      _onPanCancel();
+      return;
+    }
+    if (d.pointerCount >= 1 || _dragStart == null) {
+      // Fingers lifting out of a pinch, or a pinch that never became a drag.
+      // A scrub or a brightness slide under way when the second finger came
+      // down is cancelled: left alone, its card stayed on screen for good.
+      if (_dragIsHorizontal == true) _onHDragCancel();
+      if (_dragSwipeType != null) _swipeIndicator.value = null;
+      _hideZoomBadgeSoon();
+      _pinchLatched = d.pointerCount >= 1;
+      _dragStart = null;
+      _dragIsHorizontal = null;
+      _dragSwipeType = null;
+      return;
+    }
+    _pinchLatched = false;
+    _onPanEnd(DragEndDetails(velocity: d.velocity));
+  }
+
+  /// Clears the zoom badge a moment after the fingers leave, the same way the
+  /// brightness and volume badges clear.
+  void _hideZoomBadgeSoon() {
+    if (_swipeIndicator.value?.type != _SwipeType.zoom) return;
+    Future.delayed(const Duration(milliseconds: 600), () {
+      if (!mounted) return;
+      if (_swipeIndicator.value?.type == _SwipeType.zoom) {
+        _swipeIndicator.value = null;
+      }
+    });
+  }
+
+  /// Back to untouched. Called when a new episode loads, since a crop tuned for
+  /// one aspect ratio is wrong for the next.
+  void _resetZoom() {
+    if (_videoZoom == _kMinZoom) return;
+    setState(() => _videoZoom = _kMinZoom);
+  }
+
+  void _onPanStart(DragStartDetails d, BoxConstraints constraints) {
+    // A swipe from the system's own gesture edges (back, home, the shade)
+    // belongs to the system, not to brightness, volume or the scrub.
+    final from = _pointerDownAt ?? d.localPosition;
+    if (startsInSystemGestureArea(
+      from,
+      constraints.biggest,
+      MediaQuery.of(context).systemGestureInsets,
+    )) {
+      _dragStart = null;
+      _dragIsHorizontal = null;
+      _dragSwipeType = null;
+      return;
+    }
+    _dragStart = d.localPosition;
+    _dragIsHorizontal = null;
+    _dragSwipeType = null;
+  }
+
+  void _onPanUpdate(DragUpdateDetails d, BoxConstraints constraints) {
+    final start = _dragStart;
+    if (start == null) return;
+
+    if (_dragIsHorizontal == null) {
+      final dx = (d.localPosition.dx - start.dx).abs();
+      final dy = (d.localPosition.dy - start.dy).abs();
+      if (dx < 8 && dy < 8) return;
+      _dragIsHorizontal = dx > dy;
+
+      if (_dragIsHorizontal!) {
+        // Nothing to scrub on a broadcast, a guest without control may not
+        // seek, and a swipe over an open panel belongs to the panel. Refused
+        // here, at the start, not after a whole drag with a preview drawn.
+        if (_isLive || _panel != _SidePanel.none || _partyBlockLocal()) {
+          return;
+        }
+        final from = _pointerDownAt ?? start;
+        _onHDragStart(
+          DragStartDetails(
+            globalPosition: d.globalPosition,
+            localPosition: d.localPosition,
+          ),
+          initialDeltaPx: d.localPosition.dx - from.dx,
+          // The long side, so the rate is the same held either way.
+          widthPx: constraints.biggest.longestSide,
+        );
+        return;
+      } else {
+        final isLeft = start.dx < constraints.maxWidth * 0.5;
+        _dragSwipeType = isLeft ? _SwipeType.brightness : _SwipeType.volume;
+        if (!isDesktopPlatform) unawaited(_rebaseSwipeLevel(_dragSwipeType!));
+      }
+    }
+
+    if (_dragIsHorizontal!) {
+      _onHDragUpdate(d, constraints);
+    } else if (!isDesktopPlatform) {
+      // A disabled side is inert rather than reassigned: silently turning a
+      // left-edge swipe into a volume change would be more surprising than
+      // nothing happening, which is what the user asked for.
+      final enabled = _dragSwipeType == _SwipeType.brightness
+          ? _brightnessGestureEnabled
+          : _volumeGestureEnabled;
+      if (!enabled) return;
+      final delta = -(d.delta.dy) / (constraints.maxHeight * 0.7);
+      if (_dragSwipeType == _SwipeType.brightness) {
+        _brightness = (_brightness + delta).clamp(0.0, 1.0).toDouble();
+        if (_swipeLevelReady) _pushSystemLevels(brightness: true);
+        _swipeIndicator.value = _SwipeIndicator(
+          _SwipeType.brightness,
+          _brightness,
+        );
+      } else {
+        _volume = (_volume + delta).clamp(0.0, 1.0).toDouble();
+        if (_swipeLevelReady) _pushSystemLevels(volume: true);
+        _swipeIndicator.value = _SwipeIndicator(_SwipeType.volume, _volume);
+      }
+    }
+  }
+
+  /// The level a swipe starts from, read fresh: the volume keys and
+  /// auto-brightness move them while the player is open. Movement made while
+  /// the read is in flight is kept and added on top.
+  Future<void> _rebaseSwipeLevel(_SwipeType type) async {
+    final token = ++_swipeToken;
+    final brightness = type == _SwipeType.brightness;
+    final startLevel = brightness ? _brightness : _volume;
+    _swipeLevelReady = false;
+    double? fresh;
+    try {
+      fresh = await _systemControlsChannel.invokeMethod<double>(
+        brightness ? 'getBrightness' : 'getVolume',
+      );
+    } catch (_) {}
+    if (!mounted || token != _swipeToken) return;
+    _swipeLevelReady = true;
+    final moved = (brightness ? _brightness : _volume) - startLevel;
+    if (fresh != null) {
+      final level = (fresh + moved).clamp(0.0, 1.0).toDouble();
+      if (brightness) {
+        _brightness = level;
+      } else {
+        _volume = level;
+      }
+      if (_dragSwipeType == type) {
+        _swipeIndicator.value = _SwipeIndicator(type, level);
+      }
+    }
+    if (moved != 0) {
+      _pushSystemLevels(brightness: brightness, volume: !brightness);
+    }
+  }
+
+  void _onPanEnd(DragEndDetails d) {
+    if (_dragIsHorizontal == true) {
+      _onHDragEnd(d);
+    } else if (_dragSwipeType != null) {
+      final type = _dragSwipeType;
+      Future.delayed(const Duration(milliseconds: 600), () {
+        // Popping the player within this window disposes _swipeIndicator.
+        if (!mounted) return;
+        if (_swipeIndicator.value?.type == type) {
+          _swipeIndicator.value = null;
+        }
+      });
+    }
+    _dragStart = null;
+    _dragIsHorizontal = null;
+    _dragSwipeType = null;
+  }
+
+  void _onPanCancel() {
+    if (_dragIsHorizontal == true) _onHDragCancel();
+    _swipeIndicator.value = null;
+    _dragStart = null;
+    _dragIsHorizontal = null;
+    _dragSwipeType = null;
+  }
+}
+
+/// Whether [at] lies in the strips the system keeps for its own gestures.
+bool startsInSystemGestureArea(Offset at, Size size, EdgeInsets insets) =>
+    at.dx < insets.left ||
+    at.dx > size.width - insets.right ||
+    at.dy < insets.top ||
+    at.dy > size.height - insets.bottom;
